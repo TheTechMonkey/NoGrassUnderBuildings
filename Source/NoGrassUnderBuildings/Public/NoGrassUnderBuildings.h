@@ -34,7 +34,7 @@ struct FNoGrassFoliageInstanceKey
 };
 struct FNoGrassLightweightKey
 {
-	UClass* BuildableClass = nullptr;
+	TWeakObjectPtr<UClass> BuildableClass;
 	int32 RuntimeIndex = INDEX_NONE;
 
 	bool operator==(const FNoGrassLightweightKey& Other) const
@@ -106,11 +106,14 @@ private:
 	void HandleLightweightAdded(
 		AFGLightweightBuildableSubsystem* Subsystem,
 		UClass* BuildableClass,
-		int32 RuntimeIndex);
+		int32 RuntimeIndex,
+		const TCHAR* Source);
 	void HandleLightweightRemoving(
 		AFGLightweightBuildableSubsystem* Subsystem,
 		UClass* BuildableClass,
 		int32 RuntimeIndex);
+	bool TryTrackLightweight(AFGLightweightBuildableSubsystem* Subsystem, const FNoGrassLightweightKey& Key);
+	void ProcessPendingLightweightChanges(UWorld* World, double Now);
 	void QueueCoverageRefresh(const FBox& Bounds, const TCHAR* Reason);
 	void ProcessPendingCoverageRefresh(UWorld* World);
 	bool IsHorizontalAreaFullyCovered(const FBox& Bounds) const;
@@ -139,7 +142,7 @@ private:
 	void RemoveBoundslessPowerPole(AActor* Actor, bool bRefresh = true);
 	void AddPowerPoleToCoverageGrid(const TWeakObjectPtr<AActor>& Pole, const FBox& Bounds);
 	void RemovePowerPoleFromCoverageGrid(const TWeakObjectPtr<AActor>& Pole, const FBox& Bounds);
-	void ScanLightweightBuildables(UWorld* World);
+	bool ScanLightweightBuildables(UWorld* World, bool bQueueRefresh);
 	void AddLightweightExclusion(
 		UWorld* World,
 		const FNoGrassLightweightKey& Key,
@@ -195,8 +198,9 @@ private:
 	double NextVehiclePathSettingCheckAt = 0.0;
 	bool bVehiclePathsEnabled = true;
 	bool bInitialBuildableScanComplete = false;
-	int32 LastLightweightClassCount = INDEX_NONE;
-	int32 LastLightweightInstanceCount = INDEX_NONE;
+	bool bInitialLightweightScanComplete = false;
+	double NextLightweightRetryAt = 0.0;
+	TMap<FNoGrassLightweightKey, double> PendingLightweightAdds;
 	TMap<FNoGrassLightweightKey, FNoGrassLightweightExclusion> LightweightExclusions;
 	TMap<FIntVector, TSet<FNoGrassLightweightKey>> LightweightCoverageGrid;
 	TArray<FBox> PendingRefreshBounds;
