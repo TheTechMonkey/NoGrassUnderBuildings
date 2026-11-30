@@ -34,7 +34,7 @@ struct FNoGrassFoliageInstanceKey
 };
 struct FNoGrassLightweightKey
 {
-	UClass* BuildableClass = nullptr;
+	TWeakObjectPtr<UClass> BuildableClass;
 	int32 RuntimeIndex = INDEX_NONE;
 
 	bool operator==(const FNoGrassLightweightKey& Other) const
@@ -51,7 +51,15 @@ struct FNoGrassLightweightKey
 struct FNoGrassLightweightExclusion
 {
 	FBox Bounds{ForceInit};
+	FBox ScaledLocalBounds{ForceInit};
 	FTransform Transform = FTransform::Identity;
+	bool bAxisAligned = false;
+
+	bool Contains(const FVector& Location) const
+	{
+		return Bounds.IsInsideOrOn(Location) &&
+			(bAxisAligned || ScaledLocalBounds.IsInsideOrOn(Transform.InverseTransformPositionNoScale(Location)));
+	}
 };
 
 struct FNoGrassFootprintRun
@@ -106,12 +114,15 @@ private:
 	void HandleLightweightAdded(
 		AFGLightweightBuildableSubsystem* Subsystem,
 		UClass* BuildableClass,
-		int32 RuntimeIndex);
+		int32 RuntimeIndex,
+		const TCHAR* Source);
 	void HandleLightweightRemoving(
 		AFGLightweightBuildableSubsystem* Subsystem,
 		UClass* BuildableClass,
 		int32 RuntimeIndex);
-	void QueueCoverageRefresh(const FBox& Bounds, const TCHAR* Reason);
+	bool TryTrackLightweight(AFGLightweightBuildableSubsystem* Subsystem, const FNoGrassLightweightKey& Key);
+	void ProcessPendingLightweightChanges(UWorld* World, double Now);
+	void QueueCoverageRefresh(const FBox& Bounds, const TCHAR* Reason, bool bBatchClientLightweights = false);
 	void ProcessPendingCoverageRefresh(UWorld* World);
 	bool IsHorizontalAreaFullyCovered(const FBox& Bounds) const;
 	FIntVector GetCoverageGridCell(const FVector& Location) const;
@@ -139,12 +150,10 @@ private:
 	void RemoveBoundslessPowerPole(AActor* Actor, bool bRefresh = true);
 	void AddPowerPoleToCoverageGrid(const TWeakObjectPtr<AActor>& Pole, const FBox& Bounds);
 	void RemovePowerPoleFromCoverageGrid(const TWeakObjectPtr<AActor>& Pole, const FBox& Bounds);
-	void ScanLightweightBuildables(UWorld* World);
+	bool ScanLightweightBuildables(UWorld* World, bool bQueueRefresh);
 	void AddLightweightExclusion(
-		UWorld* World,
 		const FNoGrassLightweightKey& Key,
-		const FTransform& Transform,
-		const FBox& LocalBounds,
+		const FNoGrassLightweightExclusion& Exclusion,
 		TArray<FBox>& RefreshBounds);
 	void RemoveLightweightExclusion(
 		UWorld* World,
@@ -173,7 +182,7 @@ private:
 		bool bRefresh = true);
 	void RefreshLandscapeGrass(UWorld* World, const FBox& ChangedBounds);
 	void RefreshLandscapeGrass(UWorld* World, const TArray<FBox>& ChangedBounds);
-	void RefreshCliffGrass(UWorld* World, const TArray<FBox>& ChangedBounds);
+	void RefreshCliffGrass(UWorld* World, const TArray<FBox>& ChangedBounds, const FBox& CombinedBounds);
 	FDelegateHandle PostWorldInitializationHandle;
 	FDelegateHandle WorldCleanupHandle;
 	FDelegateHandle WorldPostActorTickHandle;
@@ -195,13 +204,15 @@ private:
 	double NextVehiclePathSettingCheckAt = 0.0;
 	bool bVehiclePathsEnabled = true;
 	bool bInitialBuildableScanComplete = false;
-	int32 LastLightweightClassCount = INDEX_NONE;
-	int32 LastLightweightInstanceCount = INDEX_NONE;
+	bool bInitialLightweightScanComplete = false;
+	double NextLightweightRetryAt = 0.0;
+	TMap<FNoGrassLightweightKey, double> PendingLightweightAdds;
 	TMap<FNoGrassLightweightKey, FNoGrassLightweightExclusion> LightweightExclusions;
 	TMap<FIntVector, TSet<FNoGrassLightweightKey>> LightweightCoverageGrid;
 	TArray<FBox> PendingRefreshBounds;
 	int32 PendingCoverageEventCount = 0;
 	double PendingCoverageQueuedAt = 0.0;
+	double PendingCoverageReadyAt = 0.0;
 	TMap<FNoGrassFoliageInstanceKey, FTransform> SuppressedFoliage;
 	TSet<TWeakObjectPtr<ULevel>> PendingStreamedLevels;
 	uint64 CoverageRevision = 0;
