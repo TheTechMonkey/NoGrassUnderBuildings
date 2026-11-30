@@ -45,6 +45,7 @@ namespace
 	constexpr double GNoGrassTargetFootprintCellTests = 50000.0;
 	constexpr double GNoGrassLightweightRetryInterval = 0.25;
 	constexpr double GNoGrassLightweightRetryTimeout = 30.0;
+	constexpr double GNoGrassClientLightweightBatchSeconds = 0.10;
 
 	bool IsFiniteBox(const FBox& Bounds)
 	{
@@ -59,6 +60,78 @@ namespace
 		return (int32(Magnitudes.X > UE_DOUBLE_SMALL_NUMBER) +
 			int32(Magnitudes.Y > UE_DOUBLE_SMALL_NUMBER) +
 			int32(Magnitudes.Z > UE_DOUBLE_SMALL_NUMBER)) == 1;
+	}
+
+	// Candidates already span the full height of Bounds. Sweep across the X
+	// edges and join the Y intervals in each stripe to prove full coverage.
+	bool HasFullHorizontalCoverage(const FBox& Bounds, TArray<FBox>& Candidates)
+	{
+		for (const FBox& Candidate : Candidates)
+		{
+			if (Candidate.Min.X <= Bounds.Min.X && Candidate.Max.X >= Bounds.Max.X &&
+				Candidate.Min.Y <= Bounds.Min.Y && Candidate.Max.Y >= Bounds.Max.Y)
+			{
+				return true;
+			}
+		}
+		if (Candidates.Num() < 2 || Bounds.Min.X >= Bounds.Max.X || Bounds.Min.Y >= Bounds.Max.Y)
+		{
+			return false;
+		}
+
+		TArray<double> XCoordinates{Bounds.Min.X, Bounds.Max.X};
+		for (const FBox& Candidate : Candidates)
+		{
+			XCoordinates.Add(FMath::Max(Candidate.Min.X, Bounds.Min.X));
+			XCoordinates.Add(FMath::Min(Candidate.Max.X, Bounds.Max.X));
+		}
+		XCoordinates.Sort();
+		Candidates.Sort([](const FBox& Left, const FBox& Right)
+		{
+			return Left.Min.Y < Right.Min.Y;
+		});
+
+		for (int32 Index = 0; Index + 1 < XCoordinates.Num(); ++Index)
+		{
+			const double MinX = XCoordinates[Index];
+			const double MaxX = XCoordinates[Index + 1];
+			if (MinX == MaxX)
+			{
+				continue;
+			}
+
+			double CoveredY = Bounds.Min.Y;
+			for (const FBox& Candidate : Candidates)
+			{
+				if (Candidate.Min.Y > CoveredY)
+				{
+					break;
+				}
+				if (Candidate.Min.X <= MinX && Candidate.Max.X >= MaxX)
+				{
+					CoveredY = FMath::Max(CoveredY, Candidate.Max.Y);
+					if (CoveredY >= Bounds.Max.Y)
+					{
+						break;
+					}
+				}
+			}
+			if (CoveredY < Bounds.Max.Y)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	bool IntersectsChangedBounds(const FBox& Bounds, const TArray<FBox>& ChangedBounds, const FBox& CombinedBounds)
+	{
+		return Bounds.IsValid && CombinedBounds.Intersect(Bounds) &&
+			(ChangedBounds.Num() == 1 || ChangedBounds.ContainsByPredicate([&Bounds](const FBox& Changed)
+			{
+				return Changed.IsValid && Changed.Intersect(Bounds);
+			}));
 	}
 
 	FNoGrassLightweightExclusion BuildLightweightExclusion(const FTransform& Transform, const FBox& LocalBounds)
@@ -193,6 +266,35 @@ bool FNoGrassLightweightFootprintTest::RunTest(const FString& Parameters)
 		Aligned.Contains(FVector(0.0, 0.0, 200.0)) && Stacked.Contains(FVector(0.0, 0.0, 200.0)));
 	TestFalse(TEXT("Upper foundation leaves ground beyond its vertical range visible"),
 		Stacked.Contains(FVector::ZeroVector));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNoGrassCoverageUnionTest,
+	"NoGrassUnderBuildings.Lightweight.CoverageUnion",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNoGrassCoverageUnionTest::RunTest(const FString& Parameters)
+{
+	const FBox Bounds(FVector::ZeroVector, FVector(10.0));
+	const FBox Left(FVector::ZeroVector, FVector(5.0, 10.0, 10.0));
+	const FBox BottomRight(FVector(5.0, 0.0, 0.0), FVector(10.0, 5.0, 10.0));
+	const FBox TopRight(FVector(5.0, 5.0, 0.0), FVector(10.0));
+	TArray<FBox> Candidates{BottomRight, TopRight, Left};
+	TestTrue(TEXT("Three adjoining boxes cover the requested area"), HasFullHorizontalCoverage(Bounds, Candidates));
+
+	Candidates = {BottomRight, FBox(FVector(5.0, 5.00001, 0.0), FVector(10.0)), Left};
+	TestFalse(TEXT("A narrow uncovered Y interval requires a refresh"), HasFullHorizontalCoverage(Bounds, Candidates));
+
+	Candidates = {BottomRight, TopRight, FBox(FVector::ZeroVector, FVector(4.99999, 10.0, 10.0))};
+	TestFalse(TEXT("A narrow uncovered X interval requires a refresh"), HasFullHorizontalCoverage(Bounds, Candidates));
+
+	const FBox Gap(FVector(4.0, 4.0, 0.0), FVector(6.0, 6.0, 10.0));
+	const TArray<FBox> Changes{
+		FBox(FVector::ZeroVector, FVector(2.0, 2.0, 10.0)),
+		FBox(FVector(8.0, 8.0, 0.0), FVector(10.0))};
+	TestFalse(TEXT("A component inside the combined bounds still needs an exact intersection"),
+		IntersectsChangedBounds(Gap, Changes, Bounds));
+	TestTrue(TEXT("An intersecting component is refreshed"), IntersectsChangedBounds(Changes[1], Changes, Bounds));
 	return true;
 }
 #endif
@@ -345,6 +447,7 @@ void FNoGrassUnderBuildingsModule::ShutdownModule()
 	PendingRefreshBounds.Empty();
 	PendingCoverageEventCount = 0;
 	PendingCoverageQueuedAt = 0.0;
+	PendingCoverageReadyAt = 0.0;
 	PendingStreamedLevels.Empty();
 	UE_LOG(LogNoGrassUnderBuildings, Display, TEXT("No Grass Under Buildings unloaded"));
 }
@@ -761,6 +864,7 @@ void FNoGrassUnderBuildingsModule::HandlePostWorldInitialization(
 		PendingRefreshBounds.Empty();
 		PendingCoverageEventCount = 0;
 		PendingCoverageQueuedAt = 0.0;
+		PendingCoverageReadyAt = 0.0;
 		PendingStreamedLevels.Empty();
 		CoverageRevision = 0;
 		AppliedFoliageRevision = MAX_uint64;
@@ -820,6 +924,7 @@ void FNoGrassUnderBuildingsModule::HandleWorldCleanup(
 		PendingRefreshBounds.Empty();
 		PendingCoverageEventCount = 0;
 		PendingCoverageQueuedAt = 0.0;
+		PendingCoverageReadyAt = 0.0;
 		PendingStreamedLevels.Empty();
 		CoverageRevision = 0;
 		AppliedFoliageRevision = MAX_uint64;
@@ -1161,7 +1266,7 @@ bool FNoGrassUnderBuildingsModule::TryTrackLightweight(
 	{
 		for (const FBox& Changed : ChangedBounds)
 		{
-			QueueCoverageRefresh(Changed, TEXT("lightweight-added"));
+			QueueCoverageRefresh(Changed, TEXT("lightweight-added"), World->GetNetMode() == NM_Client);
 		}
 	}
 	return true;
@@ -1237,13 +1342,14 @@ void FNoGrassUnderBuildingsModule::HandleLightweightRemoving(
 	RemoveLightweightExclusion(World, Key, RemovedBounds);
 	if (!IsHorizontalAreaFullyCovered(PreviousBounds))
 	{
-		QueueCoverageRefresh(PreviousBounds, TEXT("lightweight-removed"));
+		QueueCoverageRefresh(PreviousBounds, TEXT("lightweight-removed"), World->GetNetMode() == NM_Client);
 	}
 }
 
 void FNoGrassUnderBuildingsModule::QueueCoverageRefresh(
 	const FBox& Bounds,
-	const TCHAR* Reason)
+	const TCHAR* Reason,
+	bool bBatchClientLightweights)
 {
 	if (!Bounds.IsValid)
 	{
@@ -1251,10 +1357,16 @@ void FNoGrassUnderBuildingsModule::QueueCoverageRefresh(
 	}
 
 	PendingRefreshBounds.Add(Bounds);
-	++PendingCoverageEventCount;
-	if (PendingCoverageQueuedAt <= 0.0)
+	if (++PendingCoverageEventCount == 1)
 	{
 		PendingCoverageQueuedAt = FPlatformTime::Seconds();
+		// Set a fixed deadline so ongoing replication cannot postpone the refresh.
+		PendingCoverageReadyAt = bBatchClientLightweights
+			? PendingCoverageQueuedAt + GNoGrassClientLightweightBatchSeconds : 0.0;
+	}
+	else if (!bBatchClientLightweights)
+	{
+		PendingCoverageReadyAt = 0.0;
 	}
 	UE_LOG(LogNoGrassUnderBuildings, Verbose, TEXT("Queued coverage change: %s"), Reason);
 }
@@ -1265,6 +1377,11 @@ void FNoGrassUnderBuildingsModule::ProcessPendingCoverageRefresh(UWorld* World)
 	{
 		return;
 	}
+	const double StartedAt = FPlatformTime::Seconds();
+	if (StartedAt < PendingCoverageReadyAt)
+	{
+		return;
+	}
 
 	TArray<FBox> RefreshBounds = MoveTemp(PendingRefreshBounds);
 	PendingRefreshBounds.Reset();
@@ -1272,7 +1389,7 @@ void FNoGrassUnderBuildingsModule::ProcessPendingCoverageRefresh(UWorld* World)
 	PendingCoverageEventCount = 0;
 	const double QueuedAt = PendingCoverageQueuedAt;
 	PendingCoverageQueuedAt = 0.0;
-	const double StartedAt = FPlatformTime::Seconds();
+	PendingCoverageReadyAt = 0.0;
 
 	RefreshLandscapeGrass(World, RefreshBounds);
 	++CoverageRevision;
@@ -1449,69 +1566,9 @@ bool FNoGrassUnderBuildingsModule::IsHorizontalAreaFullyCovered(const FBox& Boun
 			}
 		}
 	}
-	else
-	{
-		// The area is too large for the grid, so fall back to a full scan.
-		for (const auto& Pair : ExclusionBounds)
-		{
-			if (!CollisionFootprints.Contains(Pair.Key))
-			{
-				AddCandidate(Pair.Value);
-			}
-		}
-		for (const auto& Pair : LightweightExclusions)
-		{
-			if (Pair.Value.bAxisAligned)
-			{
-				AddCandidate(Pair.Value.Bounds);
-			}
-		}
-	}
-	if (Candidates.IsEmpty())
-	{
-		return false;
-	}
-
-	TArray<double> XCoordinates{Bounds.Min.X, Bounds.Max.X};
-	TArray<double> YCoordinates{Bounds.Min.Y, Bounds.Max.Y};
-	for (const FBox& Candidate : Candidates)
-	{
-		XCoordinates.Add(FMath::Clamp<double>(Candidate.Min.X, Bounds.Min.X, Bounds.Max.X));
-		XCoordinates.Add(FMath::Clamp<double>(Candidate.Max.X, Bounds.Min.X, Bounds.Max.X));
-		YCoordinates.Add(FMath::Clamp<double>(Candidate.Min.Y, Bounds.Min.Y, Bounds.Max.Y));
-		YCoordinates.Add(FMath::Clamp<double>(Candidate.Max.Y, Bounds.Min.Y, Bounds.Max.Y));
-	}
-	XCoordinates.Sort();
-	YCoordinates.Sort();
-
-	for (int32 XIndex = 0; XIndex + 1 < XCoordinates.Num(); ++XIndex)
-	{
-		if (FMath::IsNearlyEqual(XCoordinates[XIndex], XCoordinates[XIndex + 1]))
-		{
-			continue;
-		}
-		const double X = (XCoordinates[XIndex] + XCoordinates[XIndex + 1]) * 0.5;
-		for (int32 YIndex = 0; YIndex + 1 < YCoordinates.Num(); ++YIndex)
-		{
-			if (FMath::IsNearlyEqual(YCoordinates[YIndex], YCoordinates[YIndex + 1]))
-			{
-				continue;
-			}
-			const double Y = (YCoordinates[YIndex] + YCoordinates[YIndex + 1]) * 0.5;
-			const bool bCellCovered = Candidates.ContainsByPredicate(
-				[X, Y](const FBox& Candidate)
-				{
-					return X >= Candidate.Min.X && X <= Candidate.Max.X &&
-						Y >= Candidate.Min.Y && Y <= Candidate.Max.Y;
-				});
-			if (!bCellCovered)
-			{
-				return false;
-			}
-		}
-	}
-
-	return true;
+	// Refresh oversized requests conservatively when the coverage grid cannot
+	// provide candidates for the shortcut.
+	return HasFullHorizontalCoverage(Bounds, Candidates);
 }
 
 FIntVector FNoGrassUnderBuildingsModule::GetCoverageGridCell(const FVector& Location) const
@@ -2033,7 +2090,7 @@ bool FNoGrassUnderBuildingsModule::ScanLightweightBuildables(UWorld* World, bool
 	{
 		for (const FBox& Bounds : RefreshBounds)
 		{
-			QueueCoverageRefresh(Bounds, TEXT("lightweight-initial-sync"));
+			QueueCoverageRefresh(Bounds, TEXT("lightweight-initial-sync"), World->GetNetMode() == NM_Client);
 		}
 	}
 	else if (!RefreshBounds.IsEmpty())
@@ -2979,7 +3036,20 @@ void FNoGrassUnderBuildingsModule::RefreshLandscapeGrass(
 		return;
 	}
 
-	RefreshCliffGrass(World, ChangedBounds);
+	FBox CombinedBounds(ForceInit);
+	for (const FBox& Bounds : ChangedBounds)
+	{
+		if (Bounds.IsValid)
+		{
+			CombinedBounds += Bounds;
+		}
+	}
+	if (!CombinedBounds.IsValid)
+	{
+		return;
+	}
+
+	RefreshCliffGrass(World, ChangedBounds, CombinedBounds);
 
 	for (TActorIterator<ALandscapeProxy> It(World); It; ++It)
 	{
@@ -2997,14 +3067,9 @@ void FNoGrassUnderBuildingsModule::RefreshLandscapeGrass(
 				continue;
 			}
 
-			const FBox ComponentBounds = Component->Bounds.GetBox();
-			for (const FBox& Bounds : ChangedBounds)
+			if (IntersectsChangedBounds(Component->Bounds.GetBox(), ChangedBounds, CombinedBounds))
 			{
-				if (Bounds.IsValid && ComponentBounds.Intersect(Bounds))
-				{
-					Components.Add(Component);
-					break;
-				}
+				Components.Add(Component);
 			}
 		}
 
@@ -3017,13 +3082,9 @@ void FNoGrassUnderBuildingsModule::RefreshLandscapeGrass(
 
 void FNoGrassUnderBuildingsModule::RefreshCliffGrass(
 	UWorld* World,
-	const TArray<FBox>& ChangedBounds)
+	const TArray<FBox>& ChangedBounds,
+	const FBox& CombinedBounds)
 {
-	if (!World || ChangedBounds.IsEmpty())
-	{
-		return;
-	}
-
 	for (TActorIterator<AFGCliffActor> It(World); It; ++It)
 	{
 		AFGCliffActor* Cliff = *It;
@@ -3032,18 +3093,7 @@ void FNoGrassUnderBuildingsModule::RefreshCliffGrass(
 			continue;
 		}
 
-		const FBox CliffBounds = Cliff->GetComponentsBoundingBox(true);
-		bool bIntersectsChange = false;
-		for (const FBox& Bounds : ChangedBounds)
-		{
-			if (Bounds.IsValid && CliffBounds.Intersect(Bounds))
-			{
-				bIntersectsChange = true;
-				break;
-			}
-		}
-
-		if (!bIntersectsChange)
+		if (!IntersectsChangedBounds(Cliff->GetComponentsBoundingBox(true), ChangedBounds, CombinedBounds))
 		{
 			continue;
 		}

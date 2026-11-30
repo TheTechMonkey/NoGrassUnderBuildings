@@ -122,7 +122,7 @@ private:
 		int32 RuntimeIndex);
 	bool TryTrackLightweight(AFGLightweightBuildableSubsystem* Subsystem, const FNoGrassLightweightKey& Key);
 	void ProcessPendingLightweightChanges(UWorld* World, double Now);
-	void QueueCoverageRefresh(const FBox& Bounds, const TCHAR* Reason);
+	void QueueCoverageRefresh(const FBox& Bounds, const TCHAR* Reason, bool bBatchClientLightweights = false);
 	void ProcessPendingCoverageRefresh(UWorld* World);
 	bool IsHorizontalAreaFullyCovered(const FBox& Bounds) const;
 	FIntVector GetCoverageGridCell(const FVector& Location) const;
@@ -182,7 +182,7 @@ private:
 		bool bRefresh = true);
 	void RefreshLandscapeGrass(UWorld* World, const FBox& ChangedBounds);
 	void RefreshLandscapeGrass(UWorld* World, const TArray<FBox>& ChangedBounds);
-	void RefreshCliffGrass(UWorld* World, const TArray<FBox>& ChangedBounds);
+	void RefreshCliffGrass(UWorld* World, const TArray<FBox>& ChangedBounds, const FBox& CombinedBounds);
 	FDelegateHandle PostWorldInitializationHandle;
 	FDelegateHandle WorldCleanupHandle;
 	FDelegateHandle WorldPostActorTickHandle;
@@ -212,6 +212,7 @@ private:
 	TArray<FBox> PendingRefreshBounds;
 	int32 PendingCoverageEventCount = 0;
 	double PendingCoverageQueuedAt = 0.0;
+	double PendingCoverageReadyAt = 0.0;
 	TMap<FNoGrassFoliageInstanceKey, FTransform> SuppressedFoliage;
 	TSet<TWeakObjectPtr<ULevel>> PendingStreamedLevels;
 	uint64 CoverageRevision = 0;
