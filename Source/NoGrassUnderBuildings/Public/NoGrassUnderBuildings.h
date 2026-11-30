@@ -51,7 +51,15 @@ struct FNoGrassLightweightKey
 struct FNoGrassLightweightExclusion
 {
 	FBox Bounds{ForceInit};
+	FBox ScaledLocalBounds{ForceInit};
 	FTransform Transform = FTransform::Identity;
+	bool bAxisAligned = false;
+
+	bool Contains(const FVector& Location) const
+	{
+		return Bounds.IsInsideOrOn(Location) &&
+			(bAxisAligned || ScaledLocalBounds.IsInsideOrOn(Transform.InverseTransformPositionNoScale(Location)));
+	}
 };
 
 struct FNoGrassFootprintRun
@@ -144,10 +152,8 @@ private:
 	void RemovePowerPoleFromCoverageGrid(const TWeakObjectPtr<AActor>& Pole, const FBox& Bounds);
 	bool ScanLightweightBuildables(UWorld* World, bool bQueueRefresh);
 	void AddLightweightExclusion(
-		UWorld* World,
 		const FNoGrassLightweightKey& Key,
-		const FTransform& Transform,
-		const FBox& LocalBounds,
+		const FNoGrassLightweightExclusion& Exclusion,
 		TArray<FBox>& RefreshBounds);
 	void RemoveLightweightExclusion(
 		UWorld* World,

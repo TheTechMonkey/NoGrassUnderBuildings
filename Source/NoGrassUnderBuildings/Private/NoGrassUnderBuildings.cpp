@@ -26,6 +26,10 @@
 #include "LandscapeProxy.h"
 #include "SpaceElevatorFootprint.inl"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
+
 DEFINE_LOG_CATEGORY(LogNoGrassUnderBuildings);
 
 namespace
@@ -47,6 +51,39 @@ namespace
 		return Bounds.IsValid &&
 			FMath::IsFinite(Bounds.Min.X) && FMath::IsFinite(Bounds.Min.Y) && FMath::IsFinite(Bounds.Min.Z) &&
 			FMath::IsFinite(Bounds.Max.X) && FMath::IsFinite(Bounds.Max.Y) && FMath::IsFinite(Bounds.Max.Z);
+	}
+
+	bool IsWorldAxis(const FVector& Axis)
+	{
+		const FVector Magnitudes = Axis.GetAbs();
+		return (int32(Magnitudes.X > UE_DOUBLE_SMALL_NUMBER) +
+			int32(Magnitudes.Y > UE_DOUBLE_SMALL_NUMBER) +
+			int32(Magnitudes.Z > UE_DOUBLE_SMALL_NUMBER)) == 1;
+	}
+
+	FNoGrassLightweightExclusion BuildLightweightExclusion(const FTransform& Transform, const FBox& LocalBounds)
+	{
+		FNoGrassLightweightExclusion Exclusion;
+		if (!Transform.IsValid())
+		{
+			return Exclusion;
+		}
+
+		// Runtime bounds are local to the buildable. Apply scale before adding
+		// the clearance in centimeters along the buildable's own axes.
+		const FVector FallbackExtent(400.0, 400.0, 200.0);
+		const FBox InstanceBounds = IsFiniteBox(LocalBounds) ? LocalBounds : FBox(-FallbackExtent, FallbackExtent);
+		const FVector ScaledMin = InstanceBounds.Min * Transform.GetScale3D();
+		const FVector ScaledMax = InstanceBounds.Max * Transform.GetScale3D();
+		Exclusion.ScaledLocalBounds = FBox(ScaledMin.ComponentMin(ScaledMax), ScaledMin.ComponentMax(ScaledMax))
+			.ExpandBy(FVector(100.0, 100.0, 200.0));
+		Exclusion.Transform = Transform;
+		Exclusion.Bounds = Exclusion.ScaledLocalBounds.TransformBy(Transform.ToMatrixNoScale());
+
+		const FQuat Rotation = Transform.GetRotation();
+		Exclusion.bAxisAligned = IsWorldAxis(Rotation.GetAxisX()) && IsWorldAxis(Rotation.GetAxisY()) &&
+			IsWorldAxis(Rotation.GetAxisZ());
+		return Exclusion;
 	}
 
 	bool IsUsableComponentBounds(const FBox& Bounds, const FVector& ActorLocation)
@@ -122,6 +159,43 @@ namespace
 		return true;
 	}
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNoGrassLightweightFootprintTest,
+	"NoGrassUnderBuildings.Lightweight.Footprint",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FNoGrassLightweightFootprintTest::RunTest(const FString& Parameters)
+{
+	const FBox LocalBounds(FVector(-400.0, -400.0, -50.0), FVector(400.0, 400.0, 50.0));
+	const FTransform Yaw(FRotator(0.0, 45.0, 0.0));
+	const FNoGrassLightweightExclusion Rotated = BuildLightweightExclusion(Yaw, LocalBounds);
+	const FVector Corner(600.0, 600.0, 0.0);
+	TestTrue(TEXT("World AABB includes the corner"), Rotated.Bounds.IsInsideOrOn(Corner));
+	TestFalse(TEXT("Oriented footprint leaves the corner visible"), Rotated.Contains(Corner));
+	TestTrue(TEXT("Foundation center is covered"), Rotated.Contains(FVector::ZeroVector));
+
+	const FTransform Pitch(FRotator(25.0, 45.0, 0.0), FVector(20.0, 30.0, 100.0), FVector(-2.0, 0.5, 1.0));
+	const FNoGrassLightweightExclusion Sloped = BuildLightweightExclusion(Pitch, LocalBounds);
+	TestTrue(TEXT("Sloped and scaled footprint includes the padded edge"),
+		Sloped.Contains(Pitch.TransformPositionNoScale(FVector(899.0, 299.0, 249.0))));
+	TestFalse(TEXT("Point beyond the sloped edge remains visible"),
+		Sloped.Contains(Pitch.TransformPositionNoScale(FVector(901.0, 299.0, 249.0))));
+
+	const FTransform QuarterTurn(FRotator(0.0, 90.0, 0.0));
+	const FNoGrassLightweightExclusion Aligned = BuildLightweightExclusion(QuarterTurn, LocalBounds);
+	TestTrue(TEXT("Quarter turns use the axis-aligned path"), Aligned.bAxisAligned);
+	TestFalse(TEXT("Foundation leaves the area below its vertical margin visible"),
+		Aligned.Contains(FVector(0.0, 0.0, -251.0)));
+	const FNoGrassLightweightExclusion Stacked =
+		BuildLightweightExclusion(FTransform(FVector(0.0, 0.0, 300.0)), LocalBounds);
+	TestTrue(TEXT("Overlapping vertical ranges remain covered by either foundation"),
+		Aligned.Contains(FVector(0.0, 0.0, 200.0)) && Stacked.Contains(FVector(0.0, 0.0, 200.0)));
+	TestFalse(TEXT("Upper foundation leaves ground beyond its vertical range visible"),
+		Stacked.Contains(FVector::ZeroVector));
+	return true;
+}
+#endif
 
 void FNoGrassUnderBuildingsModule::StartupModule()
 {
@@ -1064,25 +1138,25 @@ bool FNoGrassUnderBuildingsModule::TryTrackLightweight(
 	}
 
 	UWorld* World = Subsystem->GetWorld();
+	const FNoGrassLightweightExclusion Exclusion =
+		BuildLightweightExclusion(RuntimeData->Transform, RuntimeData->BoundingBox);
+	if (!IsFiniteBox(Exclusion.Bounds))
+	{
+		return false;
+	}
 	if (const FNoGrassLightweightExclusion* Existing = LightweightExclusions.Find(Key))
 	{
-		if (Existing->Transform.Equals(RuntimeData->Transform))
+		if (Existing->Transform.Equals(Exclusion.Transform) &&
+			Existing->ScaledLocalBounds == Exclusion.ScaledLocalBounds)
 		{
 			return true;
 		}
 	}
 
-	const FBox Bounds = RuntimeData->BoundingBox.TransformBy(RuntimeData->Transform).ExpandBy(
-		FVector(100.0f, 100.0f, 200.0f));
 	TArray<FBox> ChangedBounds;
 	RemoveLightweightExclusion(World, Key, ChangedBounds);
-	const bool bAlreadyCovered = ChangedBounds.IsEmpty() && IsHorizontalAreaFullyCovered(Bounds);
-	AddLightweightExclusion(
-		World,
-		Key,
-		RuntimeData->Transform,
-		RuntimeData->BoundingBox,
-		ChangedBounds);
+	const bool bAlreadyCovered = ChangedBounds.IsEmpty() && IsHorizontalAreaFullyCovered(Exclusion.Bounds);
+	AddLightweightExclusion(Key, Exclusion, ChangedBounds);
 	if (!bAlreadyCovered)
 	{
 		for (const FBox& Changed : ChangedBounds)
@@ -1315,7 +1389,7 @@ bool FNoGrassUnderBuildingsModule::IsHorizontalAreaFullyCovered(const FBox& Boun
 	{
 		if (Candidate.IsValid && Candidate.Max.X > Bounds.Min.X && Candidate.Min.X < Bounds.Max.X &&
 			Candidate.Max.Y > Bounds.Min.Y && Candidate.Min.Y < Bounds.Max.Y &&
-			Candidate.Max.Z > Bounds.Min.Z && Candidate.Min.Z < Bounds.Max.Z)
+			Candidate.Min.Z <= Bounds.Min.Z && Candidate.Max.Z >= Bounds.Max.Z)
 		{
 			Candidates.Add(Candidate);
 		}
@@ -1363,7 +1437,9 @@ bool FNoGrassUnderBuildingsModule::IsHorizontalAreaFullyCovered(const FBox& Boun
 							{
 								continue;
 							}
-							if (const FNoGrassLightweightExclusion* Existing = LightweightExclusions.Find(Key))
+							// An oriented footprint cannot prove coverage of its world-space AABB.
+							if (const FNoGrassLightweightExclusion* Existing = LightweightExclusions.Find(Key);
+								Existing && Existing->bAxisAligned)
 							{
 								AddCandidate(Existing->Bounds);
 							}
@@ -1385,7 +1461,10 @@ bool FNoGrassUnderBuildingsModule::IsHorizontalAreaFullyCovered(const FBox& Boun
 		}
 		for (const auto& Pair : LightweightExclusions)
 		{
-			AddCandidate(Pair.Value.Bounds);
+			if (Pair.Value.bAxisAligned)
+			{
+				AddCandidate(Pair.Value.Bounds);
+			}
 		}
 	}
 	if (Candidates.IsEmpty())
@@ -1863,7 +1942,7 @@ bool FNoGrassUnderBuildingsModule::IsLocationCovered(const FVector& Location) co
 		for (const FNoGrassLightweightKey& Key : *Entries)
 		{
 			if (const FNoGrassLightweightExclusion* Existing = LightweightExclusions.Find(Key);
-				Existing && Existing->Bounds.IsValid && Existing->Bounds.IsInsideOrOn(Location))
+				Existing && Existing->Contains(Location))
 			{
 				return true;
 			}
@@ -1916,12 +1995,12 @@ bool FNoGrassUnderBuildingsModule::ScanLightweightBuildables(UWorld* World, bool
 					{
 						RemoveLightweightExclusion(World, Key, RefreshBounds);
 					}
-					AddLightweightExclusion(
-						World,
-						Key,
-						RuntimeData.Transform,
-						RuntimeData.BoundingBox,
-						RefreshBounds);
+					const FNoGrassLightweightExclusion Exclusion =
+						BuildLightweightExclusion(RuntimeData.Transform, RuntimeData.BoundingBox);
+					if (IsFiniteBox(Exclusion.Bounds))
+					{
+						AddLightweightExclusion(Key, Exclusion, RefreshBounds);
+					}
 				}
 			}
 		}
@@ -1977,38 +2056,22 @@ bool FNoGrassUnderBuildingsModule::ScanLightweightBuildables(UWorld* World, bool
 }
 
 void FNoGrassUnderBuildingsModule::AddLightweightExclusion(
-	UWorld* World,
 	const FNoGrassLightweightKey& Key,
-	const FTransform& Transform,
-	const FBox& LocalBounds,
+	const FNoGrassLightweightExclusion& Exclusion,
 	TArray<FBox>& RefreshBounds)
 {
-	if (!World || !Key.BuildableClass.IsValid())
+	if (!Key.BuildableClass.IsValid())
 	{
 		return;
 	}
-
-	FBox WorldBounds(ForceInit);
-	if (LocalBounds.IsValid)
-	{
-		WorldBounds = LocalBounds.TransformBy(Transform.ToMatrixWithScale());
-	}
-	else
-	{
-		// Foundation runtime bounds should normally be populated. This conservative
-		// fallback covers a single 8 m buildable without clearing a broad area.
-		const FVector Center = Transform.GetLocation();
-		WorldBounds = FBox(Center - FVector(400.0f, 400.0f, 200.0f), Center + FVector(400.0f, 400.0f, 200.0f));
-	}
-	WorldBounds = WorldBounds.ExpandBy(FVector(100.0f, 100.0f, 200.0f));
 
 	// Lightweight instances are not UObjects. Keep their coverage as plain data
 	// and filter regenerated landscape/cliff grass through AcceptPrebuiltTree.
 	// A transient UObject owner per instance can exhaust Unreal's global object
 	// table on very large saves.
-	LightweightExclusions.Add(Key, {WorldBounds, Transform});
-	AddLightweightToCoverageGrid(Key, WorldBounds);
-	RefreshBounds.Add(WorldBounds);
+	LightweightExclusions.Add(Key, Exclusion);
+	AddLightweightToCoverageGrid(Key, Exclusion.Bounds);
+	RefreshBounds.Add(Exclusion.Bounds);
 }
 
 void FNoGrassUnderBuildingsModule::RemoveLightweightExclusion(
