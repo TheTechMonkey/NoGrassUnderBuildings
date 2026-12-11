@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.13
+
+- Fixed grass showing through foundations for players on a dedicated server or joining a multiplayer game. Foundations sent from the server are now picked up too (thanks DryTaste, #6; reported in #7).
+- Rotated foundations now clear grass along their actual edges instead of a square around them.
+- Grouped nearby foundation updates so a burst of placements triggers one grass refresh.
+
 ## 1.3.12
 
 - Checked only nearby buildings when deciding whether a placed or removed piece was already covered, so large blueprints no longer cost more as the save grows.
